@@ -47,6 +47,11 @@ document.addEventListener('DOMContentLoaded', () => {
         saveSettings();
     }
 
+    const cbGif = document.getElementById('cb-gif');
+    cbGif.addEventListener('change', () => {
+        chrome.storage.local.set({ convertGifs: cbGif.checked });
+    });
+
     cbDirect.addEventListener('change', handleRadioChange);
     cbSubfolder.addEventListener('change', handleRadioChange);
     cbSaveAs.addEventListener('change', handleRadioChange);
@@ -58,9 +63,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
 
-    chrome.storage.local.get(['downloadMode', 'subfolderName'], (result) => {
+    chrome.storage.local.get(['downloadMode', 'subfolderName', 'convertGifs'], (result) => {
         const mode = result.downloadMode || 'direct';
         inputFolderName.value = result.subfolderName || '';
+        cbGif.checked = result.convertGifs !== false;
 
         cbDirect.checked = (mode === 'direct');
         cbSubfolder.checked = (mode === 'subfolder');

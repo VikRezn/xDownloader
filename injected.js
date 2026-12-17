@@ -63,14 +63,14 @@ window.addEventListener('message', (event) => {
 
     if (allMedia.length > 0) {
         allMedia.forEach(media => {
-            if (media.type === 'video' || media.type === 'animated_gif') {
+            if ((media.type === 'video' || media.type === 'animated_gif') && media.video_info) {
                 const variants = media.video_info.variants
                     .filter(v => v.content_type === 'video/mp4')
                     .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
                 
                 if (variants.length > 0) {
                     mediaUrls.push({ 
-                        type: 'video', 
+                        type: media.type === 'animated_gif' ? 'gif' : 'video', 
                         url: variants[0].url,
                         thumbnail: media.media_url_https 
                     });
@@ -90,5 +90,5 @@ window.addEventListener('message', (event) => {
         type: 'X_DOWNLOAD_RESPONSE',
         targetId: targetId,
         media: mediaUrls
-    }, '*');
+    }, window.location.origin);
 });

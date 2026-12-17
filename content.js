@@ -1,4 +1,4 @@
-const PICKER_STYLES = `
+    const PICKER_STYLES = `
 .x-media-picker-overlay {
     position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
     background: rgba(0, 0, 0, 0.6); z-index: 9999;
@@ -65,15 +65,6 @@ const DOWNLOAD_ICON_SVG = `
 </svg>
 `;
 
-try {
-    const script = document.createElement('script');
-    script.src = chrome.runtime.getURL('injected.js');
-    script.onload = function() { this.remove(); };
-    (document.head || document.documentElement).appendChild(script);
-} catch (e) {
-    console.log("X Downloader: Extension updated. Please refresh the page.");
-}
-
 function createMediaPicker(mediaItems) {
     const overlay = document.createElement('div');
     overlay.className = 'x-media-picker-overlay';
@@ -128,19 +119,21 @@ function createMediaPicker(mediaItems) {
     const btnDownload = document.createElement('button');
     btnDownload.className = 'x-btn x-btn-primary';
     btnDownload.innerText = 'Download';
-    btnDownload.onclick = () => {
-        const urlsToDownload = [];
-        selectedIndices.forEach(index => {
-            urlsToDownload.push(mediaItems[index].url);
-        });
-
-        if (urlsToDownload.length > 0) {
-            chrome.runtime.sendMessage({
-                action: "download_media",
-                urls: urlsToDownload
-            });
+    btnDownload.onclick = async () => {
+        const selected = Array.from(selectedIndices).sort((a, b) => a - b).map(i => mediaItems[i]);
+        if (selected.length === 0) {
+            document.body.removeChild(overlay);
+            return;
         }
-        document.body.removeChild(overlay);
+        btnDownload.disabled = true;
+        btnCancel.disabled = true;
+        try {
+            await processAndDownload(selected, (p) => {
+                btnDownload.innerText = Math.round(p * 100) + '%';
+            });
+        } finally {
+            if (overlay.parentElement) document.body.removeChild(overlay);
+        }
     };
 
     actions.appendChild(btnCancel);
@@ -160,7 +153,7 @@ function hasMedia(tweet) {
     return photo || video || rawVideo;
 }
 
-function handleDownload(tweetElement) {
+function handleDownload(tweetElement, btnEl) {
     const uniqueId = Date.now().toString() + Math.random().toString().slice(2);
     tweetElement.setAttribute('data-x-downloader-target', uniqueId);
 
@@ -186,10 +179,7 @@ function handleDownload(tweetElement) {
         }
 
         if (mediaItems.length === 1) {
-            chrome.runtime.sendMessage({
-                action: "download_media",
-                urls: [mediaItems[0].url]
-            });
+            runButtonDownload(mediaItems, btnEl);
         } else {
             createMediaPicker(mediaItems);
         }
@@ -251,7 +241,7 @@ function addDownloadButton(tweet) {
 
         innerDiv.addEventListener('click', (e) => {
             e.stopPropagation();
-            handleDownload(tweet);
+            handleDownload(tweet, innerDiv);
         });
 
         buttonContainer.appendChild(innerDiv);
@@ -336,3 +326,229 @@ const observer = new MutationObserver((mutations) => {
 
 observer.observe(document.body, { childList: true, subtree: true });
 document.querySelectorAll('[data-testid="tweet"]').forEach(addDownloadButton);
+
+const getConvertSetting = () => new Promise(res => {
+    chrome.storage.local.get(['convertGifs'], r => res(r.convertGifs !== false));
+});
+
+const blobToDataUrl = (blob) => new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = () => rej(new Error('read failed'));
+    fr.readAsDataURL(blob);
+});
+
+const fetchVideoBlob = async (url) => {
+    try {
+        const r = await fetch(url);
+        if (!r.ok) throw new Error('http ' + r.status);
+        return await r.blob();
+    } catch (e) {
+        const resp = await chrome.runtime.sendMessage({ action: 'fetch_video', url });
+        if (!resp || !resp.dataUrl) throw new Error('fetch failed');
+        return await (await fetch(resp.dataUrl)).blob();
+    }
+};
+
+async function processAndDownload(mediaItems, onProgress) {
+    const convert = await getConvertSetting();
+    const gifCount = convert ? mediaItems.filter(m => m.type === 'gif').length : 0;
+    const urls = [];
+    let done = 0;
+    for (const item of mediaItems) {
+        if (convert && item.type === 'gif') {
+            try {
+                urls.push(await convertGifItem(item.url, p => onProgress((done + p) / gifCount)));
+            } catch (e) {
+                console.warn('X Downloader: GIF conversion failed, falling back to mp4', e);
+                urls.push(item.url);
+            }
+            done++;
+        } else {
+            urls.push(item.url);
+        }
+    }
+    chrome.runtime.sendMessage({ action: 'download_media', urls: urls });
+}
+
+async function runButtonDownload(mediaItems, btnEl) {
+    const orig = btnEl ? btnEl.innerHTML : null;
+    try {
+        await processAndDownload(mediaItems, (p) => {
+            if (btnEl) {
+                btnEl.style.fontSize = '10px';
+                btnEl.style.color = 'rgb(113, 118, 123)';
+                btnEl.textContent = Math.round(p * 100) + '%';
+            }
+        });
+    } finally {
+        if (btnEl && orig !== null) {
+            btnEl.innerHTML = orig;
+            btnEl.style.fontSize = '';
+            btnEl.style.color = '';
+        }
+    }
+}
+
+async function convertGifItem(url, onProgress) {
+    const blob = await fetchVideoBlob(url);
+    const objUrl = URL.createObjectURL(blob);
+    try {
+        const captured = await captureFrames(objUrl, p => onProgress(p * 0.5));
+        const gifBlob = await encodeGif(captured, p => onProgress(0.5 + p * 0.5));
+        return await blobToDataUrl(gifBlob);
+    } finally {
+        URL.revokeObjectURL(objUrl);
+    }
+}
+
+const captureFrames = (src, onProgress) => new Promise((resolve, reject) => {
+    const v = document.createElement('video');
+    v.muted = true;
+    v.preload = 'auto';
+    v.src = src;
+    v.addEventListener('error', () => reject(new Error('video load failed')));
+    v.addEventListener('loadedmetadata', async () => {
+        try {
+            const scale = Math.min(1, 480 / v.videoWidth);
+            const w = Math.round(v.videoWidth * scale);
+            const h = Math.round(v.videoHeight * scale);
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            const fps = 10;
+            const dur = v.duration;
+            const frames = [];
+            for (let t = 0; t < dur && frames.length < 300; t += 1 / fps) {
+                await new Promise((res) => {
+                    const onSeek = () => { v.removeEventListener('seeked', onSeek); res(); };
+                    v.addEventListener('seeked', onSeek);
+                    v.currentTime = Math.max(0.001, Math.min(t, dur - 0.01));
+                });
+                ctx.drawImage(v, 0, 0, w, h);
+                frames.push(ctx.getImageData(0, 0, w, h).data);
+                onProgress(Math.min(1, t / dur));
+            }
+            resolve({ frames: frames, w: w, h: h, delay: Math.round(100 / fps) });
+        } catch (err) {
+            reject(err);
+        }
+    });
+});
+
+const encodeGif = async ({ frames, w, h, delay }, onProgress) => {
+    const stride = Math.max(1, Math.floor((frames.length * w * h) / 65536)) * 4;
+    const samples = [];
+    frames.forEach(data => {
+        for (let i = 0; i < data.length; i += stride) samples.push([data[i], data[i + 1], data[i + 2]]);
+    });
+    let boxes = [samples];
+    while (boxes.length < 256) {
+        let bi = -1, bch = 0, br = 0;
+        for (let i = 0; i < boxes.length; i++) {
+            const box = boxes[i];
+            if (box.length < 2) continue;
+            for (let ch = 0; ch < 3; ch++) {
+                let mn = 255, mx = 0;
+                for (let j = 0; j < box.length; j++) {
+                    const val = box[j][ch];
+                    if (val < mn) mn = val;
+                    if (val > mx) mx = val;
+                }
+                if (mx - mn > br) { br = mx - mn; bi = i; bch = ch; }
+            }
+        }
+        if (bi < 0) break;
+        const box = boxes[bi];
+        box.sort((a, b) => a[bch] - b[bch]);
+        const mid = box.length >> 1;
+        boxes.splice(bi, 1, box.slice(0, mid), box.slice(mid));
+    }
+    const palette = boxes.map(box => {
+        let r = 0, g = 0, b = 0;
+        for (const p of box) { r += p[0]; g += p[1]; b += p[2]; }
+        const n = box.length || 1;
+        return [Math.round(r / n), Math.round(g / n), Math.round(b / n)];
+    });
+    const cache = new Map();
+    const nearest = (r, g, b) => {
+        const key = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
+        let idx = cache.get(key);
+        if (idx === undefined) {
+            let bd = Infinity;
+            idx = 0;
+            for (let i = 0; i < palette.length; i++) {
+                const p = palette[i];
+                const d = (r - p[0]) * (r - p[0]) + (g - p[1]) * (g - p[1]) + (b - p[2]) * (b - p[2]);
+                if (d < bd) { bd = d; idx = i; }
+            }
+            cache.set(key, idx);
+        }
+        return idx;
+    };
+    const lzw = (indices) => {
+        const out = [];
+        let buf = 0, bits = 0;
+        const emit = (code, size) => {
+            buf |= code << bits;
+            bits += size;
+            while (bits >= 8) { out.push(buf & 255); buf >>= 8; bits -= 8; }
+        };
+        const EOI = 257;
+        let table = new Map(), next = EOI + 1, size = 9;
+        emit(256, size);
+        let cur = indices[0];
+        for (let i = 1; i < indices.length; i++) {
+            const k = indices[i];
+            const found = table.get((cur << 8) | k);
+            if (found !== undefined) { cur = found; continue; }
+            emit(cur, size);
+            if (next === 4096) {
+                emit(256, size);
+                table = new Map();
+                next = EOI + 1;
+                size = 9;
+            } else {
+                if (next >= (1 << size)) size++;
+                table.set((cur << 8) | k, next++);
+            }
+            cur = k;
+        }
+        emit(cur, size);
+        emit(EOI, size);
+        if (bits > 0) out.push(buf & 255);
+        return out;
+    };
+    const bytes = [];
+    const w16 = (val) => bytes.push(val & 255, (val >> 8) & 255);
+    bytes.push(71, 73, 70, 56, 57, 97);
+    w16(w); w16(h);
+    bytes.push(0xF7, 0, 0);
+    for (let i = 0; i < 256; i++) {
+        const p = palette[i] || [0, 0, 0];
+        bytes.push(p[0], p[1], p[2]);
+    }
+    bytes.push(0x21, 0xFF, 0x0B, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0);
+    for (let f = 0; f < frames.length; f++) {
+        const data = frames[f];
+        const indices = new Uint8Array(w * h);
+        for (let p = 0, i = 0; p < data.length; p += 4, i++) {
+            indices[i] = nearest(data[p], data[p + 1], data[p + 2]);
+        }
+        bytes.push(0x21, 0xF9, 4, 4, delay & 255, (delay >> 8) & 255, 0, 0);
+        bytes.push(0x2C);
+        w16(0); w16(0); w16(w); w16(h);
+        bytes.push(0, 8);
+        const comp = lzw(indices);
+        for (let i = 0; i < comp.length; i += 255) {
+            const chunk = comp.slice(i, i + 255);
+            bytes.push(chunk.length, ...chunk);
+        }
+        bytes.push(0);
+        onProgress((f + 1) / frames.length);
+        await new Promise(r => setTimeout(r, 0));
+    }
+    bytes.push(0x3B);
+    return new Blob([new Uint8Array(bytes)], { type: 'image/gif' });
+};
