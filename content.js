@@ -226,8 +226,7 @@ function addDownloadButton(tweet) {
         buttonContainer.style.alignItems = 'center';
         
         buttonContainer.style.marginLeft = 'auto'; 
-        buttonContainer.style.marginRight = '4px';
-        buttonContainer.style.transform = 'translate(6px, 2px)';
+        buttonContainer.style.marginRight = '7px';
 
         const innerDiv = document.createElement('div');
         innerDiv.className = 'css-1dbjc4n r-1777fci r-bt1l66 r-bztko3 r-lrvibr r-1xvli5t r-1hdv0qi';
@@ -239,7 +238,7 @@ function addDownloadButton(tweet) {
         innerDiv.style.justifyContent = 'center';
         innerDiv.style.transition = 'background-color 0.2s';
         innerDiv.style.cursor = 'pointer'; 
-        innerDiv.style.margin = '0';
+        innerDiv.style.margin = '-8px';
 
         innerDiv.onmouseover = () => innerDiv.style.backgroundColor = 'rgba(29, 155, 240, 0.1)';
         innerDiv.onmouseout = () => innerDiv.style.backgroundColor = 'transparent';
